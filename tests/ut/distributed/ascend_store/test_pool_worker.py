@@ -2360,6 +2360,68 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
                 self.assertEqual(stats.data["load_get_keys"], 1)
                 self.assertEqual(len(stats.data["load_get_duration_seconds"]), 1)
 
+    def _mooncake_step(self, *, overlap=False):
+        worker = make_worker(self, tp_size=2, tp_rank=1, use_mla=True, extra_config={"load_async": False})
+        worker.token_database.set_group_buffers({0: [1000]}, {0: [160]})
+        meta = AscendConnectorMetadata(set(), set())
+        for name, ids, hashes in (
+            ("one", [1, 2], ["shared", "first"]),
+            ("two", [1 if overlap else 3, 4], ["shared", "second"]),
+        ):
+            meta.add_request(
+                ReqMeta(
+                    req_id=name,
+                    token_len_chunk=32,
+                    block_ids=ids,
+                    block_hashes=hashes,
+                    load_spec=LoadSpec(0, 32, can_load=True, token_len=32),
+                    can_save=True,
+                )
+            )
+        return worker, meta
+
+    def test_mooncake_sync_batch_preserves_per_request_rotation_and_duplicate_keys(self):
+        worker, meta = self._mooncake_step()
+        operations = MagicMock()
+        operations.get.return_value = [0, 0, -1, 0]
+        worker.m_store.get = operations.get
+        with patch.object(torch.npu, "current_stream", return_value=operations):
+            worker.start_load_kv(meta)
+        self.assertEqual(operations.method_calls, [call.synchronize(), call.get(ANY, ANY, ANY)])
+        keys, addrs, sizes = operations.get.call_args.args
+        self.assertEqual([k.rsplit("@", 1)[-1] for k in keys], ["first", "shared", "second", "shared"])
+        self.assertEqual(addrs, [[1320], [1160], [1640], [1480]])
+        self.assertEqual(sizes, [[160]] * 4)
+        self.assertEqual(worker.get_block_ids_with_load_errors(), {4})
+        self.assertEqual(worker.get_stats().data["load_get_keys"], 4)
+
+    def test_mooncake_sync_batch_partial_hit_invalidates_only_affected_request(self):
+        worker, meta = self._mooncake_step()
+        worker.enable_partial_hash_hits = True
+        worker.m_store.get = MagicMock(return_value=[0, 0, 0, -1])
+        with patch.object(torch.npu, "current_stream"):
+            worker.start_load_kv(meta)
+        worker.m_store.get.assert_called_once()
+        self.assertEqual(worker.get_block_ids_with_load_errors(), {3, 4})
+        self.assertEqual([r.can_save for r in meta.requests], [True, False])
+
+    def test_mooncake_sync_batch_replays_unaligned_results(self):
+        for reply in (None, [0], [0] * 5, RuntimeError("GET failed")):
+            with self.subTest(reply=reply):
+                worker, meta = self._mooncake_step()
+                worker.m_store.get = MagicMock(side_effect=[reply, [0, 0], [0, -1]])
+                with patch.object(torch.npu, "current_stream"):
+                    worker.start_load_kv(meta)
+                self.assertEqual([len(c.args[0]) for c in worker.m_store.get.call_args_list], [4, 2, 2])
+                self.assertEqual(worker.get_block_ids_with_load_errors(), {3})
+
+    def test_mooncake_sync_batch_overlapping_destinations_use_separate_gets(self):
+        worker, meta = self._mooncake_step(overlap=True)
+        worker.m_store.get = MagicMock(return_value=[0, 0])
+        with patch.object(torch.npu, "current_stream"):
+            worker.start_load_kv(meta)
+        self.assertEqual([len(c.args[0]) for c in worker.m_store.get.call_args_list], [2, 2])
+
     def test_start_load_kv_sync_uses_only_locally_projected_groups(self):
         worker = make_worker(self, extra_config={"load_async": False})
         worker.grouped_block_size = [16, 16]
