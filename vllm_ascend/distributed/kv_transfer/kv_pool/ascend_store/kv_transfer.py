@@ -115,12 +115,18 @@ def _copy_mla_chunk(ranges: tuple[np.ndarray, np.ndarray], start: int, buffer: t
     torch.ops._C_ascend.swap_blocks_batch(src, dst, torch.from_numpy(lengths[active]), _DEVICE_TO_DEVICE)
 
 
+class MLABatchRetry(RuntimeError):
+    """A malformed merged GET needs per-request failure attribution on all TP ranks."""
+
+
 def get_mla_kv(
     backend: Backend,
     keys: list[str],
     addrs: list[list[int]],
     sizes: list[list[int]],
     group: torch.distributed.ProcessGroup,
+    *,
+    batched: bool = False,
 ) -> list[int]:
     """Read each key on one TP rank, then exchange successful ranges in bounded chunks."""
     if not keys:
@@ -139,11 +145,14 @@ def get_mla_kv(
         except Exception:
             # Still participate in the collectives so peers can use the other shards.
             logger.exception("MLA KV pool shard GET failed on rank %d", rank)
-            failed[shard] = [1] * len(owned)
+            # Reserve 2 for a malformed batch. A well-formed per-key failure stays 1.
+            failed[shard] = [2 if batched else 1] * len(owned)
 
     status = torch.tensor(failed, dtype=torch.uint8, device=torch.npu.current_device())
     torch.distributed.all_reduce(status, op=torch.distributed.ReduceOp.MAX, group=group)
     failed = status.cpu().tolist()
+    if batched and 2 in failed:
+        raise MLABatchRetry
     ranges = [_mla_ranges(addrs, sizes, indices, failed) for indices in shards]
     largest = max(int(offsets[-1]) for _, offsets in ranges)
     if not largest:
