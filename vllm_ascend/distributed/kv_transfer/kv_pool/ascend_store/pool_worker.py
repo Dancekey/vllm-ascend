@@ -6,6 +6,7 @@ import threading
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Iterator, Sequence
+from typing import NamedTuple
 
 import torch
 import vllm.envs as envs
@@ -1598,6 +1599,14 @@ class BaseKVPoolWorker(ABC):
         return None
 
 
+class _MooncakeRead(NamedTuple):
+    request: ReqMeta
+    keys: list[str]
+    addrs: list[list[int]]
+    sizes: list[list[int]]
+    blocks: list[int]
+
+
 class KVPoolWorker(BaseKVPoolWorker):
     """Blockwise worker: cache layout, transfer threads, and TP shard I/O."""
 
@@ -1697,6 +1706,22 @@ class KVPoolWorker(BaseKVPoolWorker):
         logger.debug("KV pool worker start_load_kv requests=%d", len(metadata.requests))
         if len(metadata.requests) == 0:
             return
+        pending: list[_MooncakeRead] | None = None
+        if (
+            len(metadata.requests) > 1
+            and self.backend_name == "mooncake"
+            and not self.load_async
+            and not self.tp_mismatch
+            and self.num_kv_cache_groups == 1
+            and not self.use_hybrid
+            and not self.use_mamba
+            and not self.use_layerwise
+            and self._transfer_layout is None
+            and not any(self.group_uses_align_state)
+        ):
+            active = [r for r in metadata.requests if r.load_spec is not None and r.load_spec.can_load]
+            if len(active) > 1 and all(len(r.block_ids_by_group) == 1 for r in active):
+                pending = []
         for request in metadata.requests:
             load_spec = request.load_spec
             if load_spec is None or not load_spec.can_load:  # load =0
@@ -1806,6 +1831,10 @@ class KVPoolWorker(BaseKVPoolWorker):
                 len(key_list_c),
                 key_list_c[:3],
             )
+            if pending is not None:
+                # Preserve the original rank-specific rotation within each request.
+                pending.append(_MooncakeRead(request, key_list_c, addr_list_c, size_list_c, block_id_list_c))
+                continue
             load_get_start = time.perf_counter()
             self._wait_for_block_zeroing_before_get()
             ret = self.m_store.get(key_list_c, addr_list_c, size_list_c)
@@ -1856,6 +1885,58 @@ class KVPoolWorker(BaseKVPoolWorker):
                 load_group_ids,
                 len(key_list_c),
             )
+
+        if pending:
+            self._load_mooncake_batch(pending)
+
+    def _load_mooncake_batch(self, reads: list[_MooncakeRead]) -> None:
+        # One synchronous GET must never have competing writers for a physical page.
+        if len(reads) > 1:
+            blocks = [block for read in reads for block in read.blocks]
+            if len(set(blocks)) == len(blocks):
+                keys = [key for read in reads for key in read.keys]
+                addrs = [a for read in reads for a in read.addrs]
+                sizes = [s for read in reads for s in read.sizes]
+                result = self._moon_get(keys, addrs, sizes, batched=True)
+                if result is not None and len(result) == len(keys):
+                    if any(result):
+                        start = 0
+                        for read in reads:
+                            end = start + len(read.keys)
+                            self._record_mooncake_result(read, result[start:end])
+                            start = end
+                    return
+                # Do not attribute an unaligned response to an unrelated request.
+                logger.warning("No aligned Mooncake batch result. Retrying %d requests individually.", len(reads))
+
+        for read in reads:
+            result = self._moon_get(read.keys, read.addrs, read.sizes, batched=False)
+            self._record_mooncake_result(read, result)
+
+    def _moon_get(
+        self, keys: list[str], addrs: list[list[int]], sizes: list[list[int]], *, batched: bool
+    ) -> list[int] | None:
+        start = time.perf_counter()
+        self._wait_for_block_zeroing_before_get()
+        try:
+            result = self.m_store.get(keys, addrs, sizes)
+        except Exception:
+            if not batched:
+                raise
+            logger.exception("Batched Mooncake GET failed")
+            result = None
+        self._record_kv_connector_operation("load_get", time.perf_counter() - start, len(keys))
+        return result
+
+    def _record_mooncake_result(self, read: _MooncakeRead, result: list[int] | None) -> None:
+        if result is None or len(result) != len(read.keys):
+            result = [1] * len(read.keys)
+        if not any(result):
+            return
+        if self.enable_partial_hash_hits:
+            self._record_failed_request(read.request)
+        else:
+            self._record_invalid_blocks_ids(record_failed_blocks(read.blocks, result))
 
     def wait_for_save(self, connector_metadata: AscendConnectorMetadata) -> None:
         assert self.kv_send_thread is not None
