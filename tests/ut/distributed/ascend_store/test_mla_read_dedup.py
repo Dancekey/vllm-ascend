@@ -126,6 +126,64 @@ class TestMLAReadDedup(unittest.TestCase):
         self.assertEqual(self.dist.destroy_process_group.call_count, 2 if load_async else 0)
         self.dist.destroy_process_group.reset_mock()
 
+    def test_same_step_requests_share_one_exchange(self):
+        for rank in (0, 1):
+            for failed in ([0, 0], [0, 1]):
+                with self.subTest(rank=rank, failed=failed):
+                    self.dist.reset_mock()
+                    payloads = [b"abc", b"" if failed[1] else b"def"]
+                    self.simulate_peers(rank, failed, payloads)
+                    worker = make_worker(
+                        self,
+                        use_mla=True,
+                        tp_size=2,
+                        tp_rank=rank,
+                        extra_config={"load_async": False, "mla_read_dedup": True},
+                    )
+                    worker.can_put = False
+                    cache = torch.zeros(4, 3, dtype=torch.uint8)
+                    worker.token_database.set_group_buffers({0: [cache.data_ptr()]}, {0: [3]})
+                    meta = AscendConnectorMetadata(set())
+                    for req_id, block in (("first", 3), ("second", 1)):
+                        meta.add_request(
+                            ReqMeta(
+                                req_id=req_id,
+                                token_len_chunk=16,
+                                block_ids=[block],
+                                block_hashes=[req_id],
+                                load_spec=LoadSpec(0, 16, True),
+                            )
+                        )
+                    if not failed[rank]:
+                        cache[(3, 1)[rank]] = torch.tensor(list(payloads[rank]))
+                    worker.m_store.get.return_value = [failed[rank]]
+                    with patch.object(pool_worker, "get_tp_group"), patch.object(torch.npu, "current_stream"):
+                        worker._start_kv_transfer_threads()
+                        try:
+                            worker.start_load_kv(meta)
+                        finally:
+                            worker.shutdown()
+                    worker.m_store.get.assert_called_once()
+                    keys, addrs, sizes = worker.m_store.get.call_args.args
+                    self.assertEqual(len(keys), 1)
+                    self.assertEqual(addrs, [[cache[(3, 1)[rank]].data_ptr()]])
+                    self.assertEqual(sizes, [[3]])
+                    self.dist.all_reduce.assert_called_once()
+                    self.dist.all_gather_into_tensor.assert_called_once()
+                    self.assertEqual(worker.get_block_ids_with_load_errors(), {1} if failed[1] else set())
+                    self.assertEqual(bytes(cache[3].tolist()), b"abc")
+                    self.assertEqual(bytes(cache[1].tolist()), payloads[1].ljust(3, b"\x00"))
+
+    def test_malformed_batch_signals_retry_before_exchange(self):
+        for rank in (0, 1):
+            with self.subTest(rank=rank):
+                self.simulate_peers(rank, [0, 2], [b"", b""])
+                store = MagicMock()
+                store.get.return_value = [0] if rank == 0 else []
+                with self.assertRaises(kv_transfer.MLABatchRetry):
+                    kv_transfer.get_mla_kv(store, ["x", "y"], [[1], [2]], [[3], [3]], self.dist.group, batched=True)
+                self.dist.all_gather_into_tensor.assert_not_called()
+
     def test_different_local_strides_and_partial_pages(self):
         # Rank 0 can merge its adjacent pages. Rank 1 has gaps at different offsets.
         for rank, offsets in ((0, [0, 3, 5, 6]), (1, [7, 0, 5, 2])):

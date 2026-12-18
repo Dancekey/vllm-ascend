@@ -6,6 +6,7 @@ import threading
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Iterator, Sequence
+from typing import NamedTuple
 
 import torch
 import vllm.envs as envs
@@ -67,6 +68,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import
     KVCacheStoreRecvingThread,
     KVCacheStoreSendingThread,
     KVTransferThread,
+    MLABatchRetry,
     dcp_write_layout,
     get_mla_kv,
     group_lookup_key_coordinates,
@@ -1601,6 +1603,16 @@ class BaseKVPoolWorker(ABC):
         return None
 
 
+class _SyncRead(NamedTuple):
+    request: ReqMeta
+    token_len: int
+    group_ids: list[int]
+    keys: list[str]
+    addrs: list[list[int]]
+    sizes: list[list[int]]
+    blocks: list[int]
+
+
 class KVPoolWorker(BaseKVPoolWorker):
     """Blockwise worker: cache layout, transfer threads, and TP shard I/O."""
 
@@ -1728,14 +1740,7 @@ class KVPoolWorker(BaseKVPoolWorker):
             raise
         self._transfer_threads_started = True
 
-    def start_load_kv(self, metadata: AscendConnectorMetadata):
-        if self.shared_pool is not None:
-            self.shared_pool.start_load(metadata)
-            return
-        self.current_layer = 0
-        logger.debug("KV pool worker start_load_kv requests=%d", len(metadata.requests))
-        if len(metadata.requests) == 0:
-            return
+    def _iter_sync_reads(self, metadata: AscendConnectorMetadata) -> Iterator[_SyncRead]:
         for request in metadata.requests:
             load_spec = request.load_spec
             if load_spec is None or not load_spec.can_load:  # load =0
@@ -1833,6 +1838,31 @@ class KVPoolWorker(BaseKVPoolWorker):
                     block_id_list.append(block_id)
             if not key_list:
                 continue
+            yield _SyncRead(request, token_len, load_group_ids, key_list, addr_list, size_list, block_id_list)
+
+    def start_load_kv(self, metadata: AscendConnectorMetadata):
+        if self.shared_pool is not None:
+            self.shared_pool.start_load(metadata)
+            return
+        self.current_layer = 0
+        logger.debug("KV pool worker start_load_kv requests=%d", len(metadata.requests))
+        if len(metadata.requests) == 0:
+            return
+        reads = self._iter_sync_reads(metadata)
+        # Use the same replicated request order as get_mla_kv. Do not wait for another step.
+        if (
+            len(metadata.requests) > 1
+            and self._mla_read_group is not None
+            and not self.load_async
+            and self.backend_name == "mooncake"
+            and self.num_kv_cache_groups == 1
+            and not self.use_hybrid
+        ):
+            pending = list(reads)
+            if len(pending) > 1 and self._try_mla_batch(pending):
+                return
+            reads = iter(pending)
+        for request, token_len, load_group_ids, key_list, addr_list, size_list, block_id_list in reads:
             # Replicas must pack the same keys in the same order.
             rotation = 0 if self._mla_read_group is not None else self.tp_rank % len(key_list)
             key_list_c = _circular_shift(key_list, rotation)
@@ -1902,6 +1932,37 @@ class KVPoolWorker(BaseKVPoolWorker):
                 load_group_ids,
                 len(key_list_c),
             )
+
+    def _try_mla_batch(self, reads: list[_SyncRead]) -> bool:
+        group = self._mla_read_group
+        assert group is not None
+        # A single GET must never have two writers for the same destination.
+        blocks = [block for read in reads for block in read.blocks]
+        if len(set(blocks)) != len(blocks) or any(len(r.request.block_ids_by_group) != 1 for r in reads):
+            return False
+        keys = [key for read in reads for key in read.keys]
+        addrs = [row for read in reads for row in read.addrs]
+        sizes = [row for read in reads for row in read.sizes]
+        start = time.perf_counter()
+        self._wait_for_block_zeroing_before_get()
+        try:
+            failed = get_mla_kv(self.m_store, keys, addrs, sizes, group, batched=True)
+        except MLABatchRetry:
+            # All ranks saw the same reduced status. Replay the original request boundaries.
+            return False
+        self._record_kv_connector_operation("load_get", time.perf_counter() - start, mla_read_count(len(keys), group))
+        if any(failed):
+            offset = 0
+            for read in reads:
+                end = offset + len(read.keys)
+                codes = failed[offset:end]
+                if any(codes):
+                    if self.enable_partial_hash_hits:
+                        self._record_failed_request(read.request)
+                    else:
+                        self._record_invalid_blocks_ids(record_failed_blocks(read.blocks, codes))
+                offset = end
+        return True
 
     def wait_for_save(self, connector_metadata: AscendConnectorMetadata) -> None:
         assert self.kv_send_thread is not None
