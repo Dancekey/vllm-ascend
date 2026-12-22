@@ -1,7 +1,12 @@
 from __future__ import annotations
 
 import importlib
+import json
 import math
+import os
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_put_staging import (
+    PutStagingFatalSyncError,
+)
 import threading
 import time
 from abc import ABC, abstractmethod
@@ -477,7 +482,10 @@ class BaseKVPoolWorker(ABC):
             )
         # The connector's extra_config (with MultiConnector the child's own
         # config, not the top-level one) carries the QoS the backends inject.
-        backend_kwargs["extra_config"] = extra_config
+        if self.backend_name == "mooncake" and not self.can_put:
+            backend_kwargs["extra_config"] = {**(extra_config or {}), "_ascend_store_can_put": False}
+        else:
+            backend_kwargs["extra_config"] = extra_config
         self.m_store = real_backend(  # type: ignore[misc]
             parallel_config,
             **backend_kwargs,
@@ -1011,25 +1019,56 @@ class BaseKVPoolWorker(ABC):
             self._invalid_block_ids.clear()
         return invalid_blocks
 
+    def _mc6_write_wait_trace(self, has_prev: bool, wait_ms: float, start_ns: int, end_ns: int) -> None:
+        if getattr(self, "_mc6_wait_trace_broken", False):
+            return
+        _mc6_tdir = os.getenv("MC6_TRACE_DIR")
+        if not _mc6_tdir:
+            return
+        try:
+            seq = getattr(self, "_mc6_wait_step_seq", 0) + 1
+            self._mc6_wait_step_seq = seq
+            _wf = getattr(self, "_mc6_wait_trace_file", None)
+            if _wf is None:
+                os.makedirs(_mc6_tdir, exist_ok=True)
+                _wf = open(os.path.join(_mc6_tdir, f"wait_save_r{self.tp_rank}.jsonl"), "a", encoding="utf-8", buffering=1)
+                self._mc6_wait_trace_file = _wf
+            from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.runtime_config import get_cfg_str
+            _wtag = get_cfg_str("trace_tag", "MC6_TRACE_TAG", "")
+            _wf.write(json.dumps({
+                "event": "wait_prev_save", "tag": _wtag, "rank": self.tp_rank,
+                "step_seq": seq, "has_prev": has_prev, "wait_ms": wait_ms,
+                "start_ns": start_ns, "end_ns": end_ns,
+            }, separators=(",", ":")) + "\n")
+        except Exception as _we:
+            self._mc6_wait_trace_broken = True
+            logger.warning("wait_for_previous_save trace disabled after I/O error: %s", _we)
+
     def wait_for_previous_save(self) -> None:
         save_batch = self._previous_save_batch
         if save_batch is None:
+            _now = time.perf_counter_ns()
+            self._mc6_write_wait_trace(False, 0.0, _now, _now)
             return
 
         assert self.kv_send_thread is not None
         send_thread = self.kv_send_thread
         wait_start = time.perf_counter()
+        start_ns = time.perf_counter_ns()
         while True:
             send_thread.raise_if_failed()
             if save_batch.done.wait(timeout=SAVE_BATCH_FAILURE_POLL_INTERVAL_S):
                 break
+        send_thread.raise_if_failed()
         elapsed = time.perf_counter() - wait_start
+        end_ns = time.perf_counter_ns()
         logger.debug(
             "Previous KV save batch completed after waiting %.3f ms tp_rank=%d",
             elapsed * 1000,
             self.tp_rank,
         )
         self._previous_save_batch = None
+        self._mc6_write_wait_trace(True, elapsed * 1000.0, start_ns, end_ns)
 
     def get_finished(self, finished_req_ids: set[str], meta: AscendConnectorMetadata) -> tuple[set[str], set[str]]:
         if self.kv_send_thread is not None:
@@ -1909,6 +1948,8 @@ class KVPoolWorker(BaseKVPoolWorker):
                 )
             raise RuntimeError(f"{send_thread.name} exited with {queue.unfinished_tasks} unfinished saves")
         if send_thread._fatal_error is not None:
+            if isinstance(send_thread._fatal_error, PutStagingFatalSyncError):
+                raise send_thread._fatal_error
             logger.error(
                 "KV send thread %s failed before disconnect: %s",
                 send_thread.name,

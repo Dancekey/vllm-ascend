@@ -27,7 +27,16 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base impor
     require_aligned_batch_results,
     set_scheduler_device,
 )
+import time
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_keys import LayerwiseKeyBuilder
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_put_staging import (
+    MooncakePutStaging,
+    PutStagingFatalSyncError,
+    resolve_put_staging_decision,
+)
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.runtime_config import (
+    get_cfg_str as _mc6_get_cfg_str,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import (
     BufferDescriptor,
     MemoryLocation,
@@ -320,6 +329,12 @@ def _inject_store_qos(extra_config: dict[str, Any] | None) -> None:
 class MooncakeBackend(Backend):
     layerwise_data_plane: str | None = "block_key"
     LAYERWISE_SEND_FENCE_BACKLOG = 8
+    _put_staging: MooncakePutStaging | None = None
+    _put_btrace_file: Any = None
+    _put_btrace_broken: bool = False
+    _put_lifecycle_cond: threading.Condition | None = None
+    _active_puts: int = 0
+    _put_lifecycle_blocked: bool = False
 
     @classmethod
     def bind_layerwise_keys(
@@ -444,17 +459,83 @@ class MooncakeBackend(Backend):
         self._contribute_memory = contribute_memory
         self._store_initialized = False
         self._store_init_lock = threading.Lock()
+        self._put_lifecycle_cond = threading.Condition()
+        self._active_puts = 0
+        self._put_lifecycle_blocked = False
         self._prefetch_conf = SsdPrefetchConf.disabled()
 
+        options = extra_config or {}
         if not self._lazy_init:
             self.store = self._setup_store()
             self._store_initialized = True
+            decision = resolve_put_staging_decision(
+                options,
+                contribute_memory=contribute_memory,
+                lazy_init=self._lazy_init,
+                store_info=self.config,
+                use_fabric_mem=self._use_fabric_mem,
+                use_store_independent_te=self._use_store_independent_te,
+                use_dict_setup=self._prefetch_conf.use_dict_setup,
+            )
+            if decision.enabled:
+                reg_fn, unreg_fn = self._make_put_scratch_reg_hooks()
+                self._put_staging = MooncakePutStaging(
+                    decision.capacity_bytes,
+                    self.device_id,
+                    register_scratch_fn=reg_fn,
+                    unregister_scratch_fn=unreg_fn,
+                )
+                logger.info(
+                    "Mooncake PUT-Only staging enabled (%d MiB, fabric_mem=%s, ind_te=%s, reason=%s).",
+                    decision.capacity_bytes >> 20,
+                    self._use_fabric_mem,
+                    self._use_store_independent_te,
+                    decision.reason,
+                )
+            elif decision.reason != "switch_off":
+                logger.info("Mooncake PUT-Only staging bypassed (%s).", decision.reason)
 
     # Normal shutdown keeps the inherited no-op close(); only in-place recovery
     # releases the store while the process stays alive.
+    def _get_put_lifecycle_cond(self) -> threading.Condition:
+        cond = self._put_lifecycle_cond
+        if cond is None:
+            cond = threading.Condition()
+            self._put_lifecycle_cond = cond
+        return cond
+
+    def _enter_put_lifecycle_block(self) -> None:
+        cond = self._get_put_lifecycle_cond()
+        with cond:
+            self._put_lifecycle_blocked = True
+            while self._active_puts > 0:
+                cond.wait()
+
+    def _exit_put_lifecycle_block(self) -> None:
+        cond = self._get_put_lifecycle_cond()
+        with cond:
+            self._put_lifecycle_blocked = False
+            cond.notify_all()
+
+    def _make_put_scratch_reg_hooks(self):
+        if self._use_fabric_mem:
+            return None, None
+        if self._use_store_independent_te:
+            def _reg(ptr: int, size: int) -> int:
+                assert self.store is not None
+                return int(self.store.register_buffer(ptr, size))
+            def _unreg(ptr: int) -> int:
+                assert self.store is not None
+                return int(self.store.unregister_buffer(ptr))
+            return _reg, _unreg
+        raise RuntimeError("Shared global_te is unsupported for Mooncake PUT staging.")
+
     def release_for_recovery(self) -> None:
         """Release the store's engine reference after its transfer threads exit."""
+        self._enter_put_lifecycle_block()
         with self._store_init_lock:
+            if self._put_staging is not None:
+                self._put_staging.suspend(unregister=True)
             if self.store is not None:
                 result = self.store.close()
                 if result not in (None, 0):
@@ -675,8 +756,15 @@ class MooncakeBackend(Backend):
             local_hostname = get_ip()
             global_te.get_transfer_engine(local_hostname, device_name=None)
             global_te.register_buffer(ptrs, sizes)
+        if self._put_staging is not None:
+            self._put_staging.register(ptrs, sizes)
+        self._exit_put_lifecycle_block()
 
     def unregister_kv_caches(self) -> None:
+        self._enter_put_lifecycle_block()
+        if self._put_staging is not None:
+            self._put_staging.assert_safe_for_kv_unregister()
+            self._put_staging.suspend()
         for ptr in self._device_regions:
             if ptr in self._released_regions:
                 continue
@@ -695,6 +783,9 @@ class MooncakeBackend(Backend):
             if ret != 0:
                 raise RuntimeError(f"Mooncake register_buffer failed for {ptr:#x} with code {ret}")
             self._released_regions.remove(ptr)
+        if self._put_staging is not None:
+            self._put_staging.restore()
+        self._exit_put_lifecycle_block()
 
     def exists(self, keys: list[str]) -> list[int]:
         if self._lazy_init and not self._store_initialized:
@@ -829,10 +920,58 @@ class MooncakeBackend(Backend):
             raise ValueError("Mooncake does not support Host pool transfers")
         self.ensure_initialized()
         assert self.store is not None
+        _cond = self._get_put_lifecycle_cond()
+        with _cond:
+            if self._put_staging is not None and self._put_staging.source_kv_unsafe:
+                raise PutStagingFatalSyncError(
+                    "Refusing Mooncake PUT: prior MTE gather stream sync failed; source KV unsafe."
+                )
+            if self._put_lifecycle_blocked:
+                logger.warning("Skipping Mooncake PUT (%d keys): backend is suspended/recovering.", len(keys))
+                return False
+            self._active_puts += 1
         try:
             config = self._build_replicate_config()
             _emit_whole_key_debug_event("put", len(keys))
-            res = self.store.batch_put_from_multi_buffers(keys, addrs, sizes, config)
+            _t0 = time.perf_counter_ns()
+            _pst = self._put_staging
+            _tag = _mc6_get_cfg_str("trace_tag", "MC6_TRACE_TAG", "")
+            _mode = _pst._current_mode() if _pst is not None else "off"
+            res = None
+            _staged = False
+            _direct_sdk_ms = 0.0
+            if _pst is not None:
+                res = _pst.transfer_put(self.store, keys, addrs, sizes, config, trace_tag=_tag)
+                if res is not None:
+                    _staged = True
+            if res is None:
+                _ts0 = time.perf_counter_ns()
+                res = self.store.batch_put_from_multi_buffers(keys, addrs, sizes, config)
+                _ts1 = time.perf_counter_ns()
+                _direct_sdk_ms = (_ts1 - _ts0) / 1e6
+            _t1 = time.perf_counter_ns()
+            _tdir = os.getenv("MC6_TRACE_DIR")
+            if _tdir and not self._put_btrace_broken:
+                try:
+                    if self._put_btrace_file is None:
+                        os.makedirs(_tdir, exist_ok=True)
+                        self._put_btrace_file = open(
+                            os.path.join(_tdir, f"put_b_r{self.device_id}.jsonl"),
+                            "a", encoding="utf-8", buffering=1,
+                        )
+                    _res_ints = [int(v) for v in res]
+                    _ok_keys = sum(1 for v in _res_ints if v >= 0)
+                    _neg = [v for v in _res_ints if v < 0]
+                    self._put_btrace_file.write(json.dumps({
+                        "event": "backend_put", "tag": _tag, "mode": _mode, "rank": self.device_id,
+                        "keys": len(keys), "ok_keys": _ok_keys, "neg_codes": _neg[:8],
+                        "staged": _staged, "total_ms": (_t1 - _t0) / 1e6,
+                        "direct_sdk_ms": _direct_sdk_ms,
+                        "ok": (len(_res_ints) == len(keys)) and (len(_neg) == 0) and (_ok_keys == len(keys)),
+                    }, separators=(",", ":")) + "\n")
+                except Exception as _te:
+                    self._put_btrace_broken = True
+                    logger.warning("Mooncake PUT backend trace disabled after I/O error: %s", _te)
             failed_codes = [int(value) for value in res if value < 0]
             failed_count = len(failed_codes)
             if failed_count:
@@ -846,8 +985,19 @@ class MooncakeBackend(Backend):
                 logger.debug("Failed to put key details. keys=%s, result=%s", keys, res)
                 if self._lazy_init:
                     logger.warning("First DSV4(compress) request failure is expected. This is normal behavior.")
+            if _pst is not None and _pst.source_kv_unsafe:
+                raise PutStagingFatalSyncError(
+                    "Mooncake PUT staging marked source KV unsafe during transfer."
+                )
             return [int(value) >= 0 for value in res]
+        except PutStagingFatalSyncError:
+            raise
         except Exception as e:
+            _pst_err = getattr(self, "_put_staging", None)
+            if _pst_err is not None and _pst_err.source_kv_unsafe:
+                raise PutStagingFatalSyncError(
+                    f"Mooncake PUT staging marked source KV unsafe after {type(e).__name__}: {e}"
+                ) from e
             logger.error(
                 "Failed to put %d keys out of %d. type=%s, error=%s. Check store state and memory.",
                 len(keys),
@@ -859,6 +1009,11 @@ class MooncakeBackend(Backend):
             if self._lazy_init:
                 logger.warning("First DSV4(compress) request failure is expected. This is normal behavior.")
             return False
+        finally:
+            with _cond:
+                self._active_puts -= 1
+                if self._active_puts == 0:
+                    _cond.notify_all()
 
     def get(
         self,

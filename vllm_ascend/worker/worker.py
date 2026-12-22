@@ -105,6 +105,9 @@ from vllm_ascend.device_allocator.sleep_mem_optimized import SleepWakeupManager
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbState
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import uses_sfa_dspark_kv_transfer
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_put_staging import (
+    mooncake_put_staging_device_bytes,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import DEVICE_BUFFER_ALIGNMENT
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
     get_layerwise_ascend_store_config,
@@ -440,6 +443,7 @@ class NPUWorker(GPUWorker):
         # sleep() and wake_up() do not call super() yet, so they repeat the KV
         # connector hooks of upstream's GPUWorker by hand; RFC #22572 P6
         # converges both to super(), which drops these copies.
+        self._drain_store_send_queues()
         global_te.unregister_buffer()
         if has_kv_transfer_group():
             get_kv_transfer_group().unregister_kv_caches()
@@ -837,7 +841,11 @@ class NPUWorker(GPUWorker):
         """
         GiB = lambda b: b / GiB_bytes
 
-        maybe_apply_startup_plan(self)
+        put_staging_bytes = mooncake_put_staging_device_bytes(
+            self.vllm_config.kv_transfer_config, vllm_config=self.vllm_config
+        )
+        if not put_staging_bytes:
+            maybe_apply_startup_plan(self)
 
         if self.vllm_config.attention_config.hisparse_config is not None:
             from vllm_ascend.hisparse.backend import prepare_hisparse_workspaces
@@ -866,6 +874,8 @@ class NPUWorker(GPUWorker):
             # Explicit and startup-plan budgets are physical bytes too. Apply
             # the same private multi-group allocation correction as profiling
             # before the offload and KVPP budget conversions.
+            if put_staging_bytes:
+                kv_cache_memory_bytes = max(0, kv_cache_memory_bytes - put_staging_bytes)
             kv_cache_memory_bytes = self._scale_kv_cache_memory_for_multi_group(kv_cache_memory_bytes)
             return self._apply_kvpp_memory_budget(
                 self._apply_kv_offload_decode_memory_constraints(kv_cache_memory_bytes)
@@ -915,6 +925,8 @@ class NPUWorker(GPUWorker):
             "isolate vLLM in its own container."
         )
         self.available_kv_cache_memory_bytes = self.requested_memory - profile_result.non_kv_cache_memory
+        if put_staging_bytes:
+            self.available_kv_cache_memory_bytes = max(0, self.available_kv_cache_memory_bytes - put_staging_bytes)
         self.available_kv_cache_memory_bytes = self._scale_kv_cache_memory_for_multi_group(
             self.available_kv_cache_memory_bytes,
         )
