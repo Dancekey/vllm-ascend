@@ -20,6 +20,12 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base impor
     require_aligned_batch_results,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import MemoryLocation
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_put_staging import (
+    PutStagingFatalSyncError,
+)
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.put_queue_coalescer import (
+    PutQueueCoalescer,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import ReqMeta
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_keys import (
     block_hash_to_str,
@@ -825,12 +831,12 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
         return completed_events
 
     def _handle_request_exception(self, request_data: Any):
-        def finish_failed_request(failed_request: Any) -> None:
+        def finish_failed_request(failed_request: Any, *, emit_event_always: bool = False) -> None:
             if isinstance(failed_request, ReqMeta):
                 remaining = self.finish_store_job(failed_request)
                 if remaining == 0:
                     self.set_finished_request(failed_request.req_id)
-                if remaining is not None and failed_request.event_id is not None:
+                if failed_request.event_id is not None and (emit_event_always or remaining is not None):
                     with self.completed_events_lock:
                         self.completed_events[failed_request.event_id] = (
                             self.completed_events.get(failed_request.event_id, 0) + 1
@@ -846,8 +852,8 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
         queued_request_count = self.request_queue.qsize()
         current_needs_ack = self.request_queue.unfinished_tasks > queued_request_count
         if request_data is not None:
-            finish_failed_request(request_data)
             if current_needs_ack:
+                finish_failed_request(request_data, emit_event_always=True)
                 self.request_queue.task_done()
         # Acknowledge each dequeued item exactly once, including batch fences.
         for _ in range(queued_request_count):
@@ -855,13 +861,19 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
                 queued_request = self.request_queue.get_nowait()
             except queue.Empty:
                 break
-            finish_failed_request(queued_request)
+            finish_failed_request(queued_request, emit_event_always=True)
             self.request_queue.task_done()
 
     def _handle_request(self, req_meta: ReqMeta | KVCacheStoreBatch):
         if isinstance(req_meta, KVCacheStoreBatch):
             req_meta.done.set()
             self.request_queue.task_done()
+            return
+        _coalescer = getattr(self, "_mc6_put_coalescer", None)
+        if _coalescer is None:
+            _coalescer = PutQueueCoalescer(self)
+            self._mc6_put_coalescer = _coalescer
+        if _coalescer.try_handle_request(req_meta, KVCacheStoreBatch):
             return
 
         if self.worker is not None and getattr(self.worker, "tp_mismatch", False):
@@ -875,17 +887,21 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
                         self._clear_retry_token_ids(req_meta)
                     else:
                         self._remember_retry_token_ids(req_meta)
+            except PutStagingFatalSyncError:
+                _fatal_sync = True
+                raise
             except Exception:
                 self._remember_retry_token_ids(req_meta)
                 logger.exception("Failed to store KV cache for TP-mismatch request %s", req_id)
             finally:
-                remaining = self.finish_store_job(req_meta) if tracked_request else None
-                if tracked_request and remaining == 0:
-                    self.set_finished_request(req_id)
-                if req_meta.event_id is not None:
-                    with self.completed_events_lock:
-                        self.completed_events[req_meta.event_id] = 1
-                self.request_queue.task_done()
+                if not locals().get("_fatal_sync", False):
+                    remaining = self.finish_store_job(req_meta) if tracked_request else None
+                    if tracked_request and remaining == 0:
+                        self.set_finished_request(req_id)
+                    if req_meta.event_id is not None:
+                        with self.completed_events_lock:
+                            self.completed_events[req_meta.event_id] = 1
+                    self.request_queue.task_done()
             return
 
         req_id = req_meta.req_id
@@ -901,17 +917,21 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
                 self._clear_retry_token_ids(req_meta)
             else:
                 self._remember_retry_token_ids(req_meta)
+        except PutStagingFatalSyncError:
+            _fatal_sync = True
+            raise
         except Exception:
             self._remember_retry_token_ids(req_meta)
             logger.exception("Failed to store KV cache for request %s", req_id)
         finally:
-            remaining = self.finish_store_job(req_meta) if tracked_request else None
-            if tracked_request and remaining == 0:
-                self.set_finished_request(req_id)
-            if req_meta.event_id is not None:
-                with self.completed_events_lock:
-                    self.completed_events[req_meta.event_id] = 1
-            self.request_queue.task_done()
+            if not locals().get("_fatal_sync", False):
+                remaining = self.finish_store_job(req_meta) if tracked_request else None
+                if tracked_request and remaining == 0:
+                    self.set_finished_request(req_id)
+                if req_meta.event_id is not None:
+                    with self.completed_events_lock:
+                        self.completed_events[req_meta.event_id] = 1
+                self.request_queue.task_done()
 
     def _store_boundary_puts(self, req_meta: ReqMeta) -> bool:
         """Store complete pages/checkpoints under their exact boundary keys."""
