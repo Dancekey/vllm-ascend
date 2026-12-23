@@ -386,7 +386,7 @@ def _all_gather_hidden_states_and_residual(
     combined_states = tensor_model_parallel_all_gather(combined_states, 0)
     combined_states = combined_states[:num_tokens]
     hidden_states, residual = combined_states.split([hidden_size, hidden_size], dim=-1)
-    return hidden_states.contiguous(), residual.contiguous()
+    return hidden_states, residual.contiguous()
 
 
 def _capture_aux_hidden_state(
@@ -495,6 +495,8 @@ def _patched_forward(
                 positions.shape[0],
                 self.hidden_size,
             )
+            # Restrict hidden_states contiguity materialization to PP sends.
+            hidden_states = hidden_states.contiguous()
         pp_output = IntermediateTensors({"hidden_states": hidden_states, "residual": residual})
         # vLLM's buffer-mutation check also sees names in traced-out branches.
         # Avoid leaving "update" in the forward's co_names for PP=1.

@@ -615,7 +615,7 @@ def test_sequence_parallel_forward_matches_dense_reference(monkeypatch, tp_size,
 
 @pytest.mark.parametrize("num_tokens", [1, 3])
 @pytest.mark.parametrize("with_residual", [False, True])
-def test_all_gather_hidden_states_and_residual_returns_contiguous_tensors(monkeypatch, num_tokens, with_residual):
+def test_all_gather_hidden_states_and_residual_preserves_hidden_view(monkeypatch, num_tokens, with_residual):
     hidden_size = 4
     shard_rows = (num_tokens + 1) // 2
     hidden = torch.arange(shard_rows * hidden_size, dtype=torch.float32).reshape(shard_rows, hidden_size)
@@ -631,14 +631,16 @@ def test_all_gather_hidden_states_and_residual_returns_contiguous_tensors(monkey
     )
 
     expected_hidden = torch.cat([hidden, hidden + 10.0], dim=0)[:num_tokens]
-    assert out_hidden.is_contiguous()
     torch.testing.assert_close(out_hidden, expected_hidden)
     if with_residual:
         assert residual is not None
         expected_residual = torch.cat([residual, residual + 10.0], dim=0)[:num_tokens]
         assert out_residual is not None and out_residual.is_contiguous()
+        if num_tokens > 1:
+            assert not out_hidden.is_contiguous()
         torch.testing.assert_close(out_residual, expected_residual)
     else:
+        assert out_hidden.is_contiguous()
         assert out_residual is None
 
 
