@@ -751,3 +751,131 @@ def test_pp_boundary_gathers_sequence_parallel_states_before_send(monkeypatch, n
     torch.testing.assert_close(out["hidden_states"][0], torch.full((4,), 2.0))
     torch.testing.assert_close(out["residual"][0], torch.full((4,), 3.0))
     gather.assert_called_once()
+
+
+def _make_distinct_sentinel_all_gather(
+    tp_size: int, tp_rank: int, num_tokens: int, *, hidden_val: float = 2.0, residual_val: float = 5.0
+):
+    calls: list[tuple[int, ...]] = []
+
+    def fake_all_gather(tensor: torch.Tensor, dim: int = 0) -> torch.Tensor:
+        assert dim == 0
+        calls.append(tuple(tensor.shape))
+        chunks = []
+        for rank in range(tp_size):
+            if rank == tp_rank:
+                chunks.append(tensor)
+            elif rank * tensor.shape[0] < num_tokens:
+                hidden = torch.full((tensor.shape[0], 4), hidden_val, dtype=tensor.dtype)
+                residual = torch.full((tensor.shape[0], 4), residual_val, dtype=tensor.dtype)
+                chunks.append(torch.cat([hidden, residual], dim=-1))
+            else:
+                chunks.append(torch.zeros_like(tensor))
+        return torch.cat(chunks, dim=0)
+
+    return fake_all_gather, calls
+
+
+@pytest.mark.parametrize("tp_size,num_tokens,tp_rank", [(2, 1, 1), (16, 5, 0), (16, 5, 7)])
+@pytest.mark.parametrize("is_first_rank", [True, False])
+def test_pp_boundary_non_zero_tp_rank_and_intermediate_stage(monkeypatch, tp_size, num_tokens, tp_rank, is_first_rank):
+    """Cover non-zero TP rank T=1 send, 2<=T<=TP single-row shard, and middle PP stages."""
+    monkeypatch.setattr(
+        patch_deepseek_v2,
+        "get_pp_group",
+        lambda: SimpleNamespace(is_first_rank=is_first_rank, is_last_rank=False),
+    )
+    fake_gather, calls = _make_distinct_sentinel_all_gather(
+        tp_size, tp_rank, num_tokens, hidden_val=2.0, residual_val=5.0
+    )
+    monkeypatch.setattr(patch_deepseek_v2, "tensor_model_parallel_all_gather", fake_gather)
+
+    class _SentinelSPLayer:
+        use_sequence_parallel_moe = True
+
+        def __call__(self, positions, hidden_states, residual, scaling):
+            shard = (positions.shape[0] + tp_size - 1) // tp_size
+            is_valid = tp_rank * shard < positions.shape[0]
+            h_val = 2.0 if is_valid else 0.0
+            r_val = 5.0 if is_valid else 0.0
+            return torch.full((shard, 4), h_val), torch.full((shard, 4), r_val)
+
+    model = SimpleNamespace(
+        config=SimpleNamespace(llama_4_scaling=None),
+        hidden_size=4,
+        layers=[_SentinelSPLayer()],
+        start_layer=0,
+        end_layer=1,
+        aux_hidden_state_layers=(),
+        send_pp_topk_indices=False,
+        topk_indices_buffer=None,
+        embed_input_ids=lambda ids: torch.ones((len(ids), 4)),
+        collect_remote_aux_hidden_states=lambda intermediate: [],
+        pack_local_aux_hidden_states=lambda states: {},
+    )
+    positions = torch.arange(num_tokens)
+    incoming = (
+        None
+        if is_first_rank
+        else IntermediateTensors(
+            {"hidden_states": torch.ones((num_tokens, 4)), "residual": torch.ones((num_tokens, 4))}
+        )
+    )
+    out = _patched_forward(model, positions if is_first_rank else None, positions, incoming)
+    assert isinstance(out, IntermediateTensors)
+    assert out["hidden_states"].shape == (num_tokens, 4)
+    assert out["residual"].shape == (num_tokens, 4)
+    assert out["hidden_states"].is_contiguous()
+    assert out["residual"].is_contiguous()
+    torch.testing.assert_close(out["hidden_states"], torch.full((num_tokens, 4), 2.0))
+    torch.testing.assert_close(out["residual"], torch.full((num_tokens, 4), 5.0))
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("num_tokens,tp_rank", [(1, 1), (5, 0)])
+def test_last_pp_stage_gathers_distinct_hidden_and_residual_before_norm(monkeypatch, num_tokens, tp_rank):
+    """Ensure final norm receives restored rank-0 hidden and residual on the last PP stage."""
+    monkeypatch.setattr(
+        patch_deepseek_v2, "get_pp_group", lambda: SimpleNamespace(is_first_rank=False, is_last_rank=True)
+    )
+    fake_gather, calls = _make_distinct_sentinel_all_gather(2, tp_rank, num_tokens, hidden_val=2.0, residual_val=5.0)
+    monkeypatch.setattr(patch_deepseek_v2, "tensor_model_parallel_all_gather", fake_gather)
+
+    norm_inputs: list[tuple[tuple[int, ...], tuple[int, ...] | None, float, float | None]] = []
+
+    def spy_norm(hidden_states: torch.Tensor, residual: torch.Tensor | None):
+        r_shape = None if residual is None else tuple(residual.shape)
+        r_val = None if residual is None else float(residual[0, 0])
+        norm_inputs.append((tuple(hidden_states.shape), r_shape, float(hidden_states[0, 0]), r_val))
+        return (hidden_states if residual is None else hidden_states + residual), None
+
+    class _SentinelSPLayer:
+        use_sequence_parallel_moe = True
+
+        def __call__(self, positions, hidden_states, residual, scaling):
+            shard = (positions.shape[0] + 1) // 2
+            is_valid = tp_rank * shard < positions.shape[0]
+            h_val = 2.0 if is_valid else 0.0
+            r_val = 5.0 if is_valid else 0.0
+            return torch.full((shard, 4), h_val), torch.full((shard, 4), r_val)
+
+    model = SimpleNamespace(
+        config=SimpleNamespace(llama_4_scaling=None),
+        hidden_size=4,
+        layers=[_SentinelSPLayer()],
+        start_layer=0,
+        end_layer=1,
+        aux_hidden_state_layers=(),
+        send_pp_topk_indices=False,
+        topk_indices_buffer=None,
+        collect_remote_aux_hidden_states=lambda intermediate: [],
+        norm=spy_norm,
+    )
+    positions = torch.arange(num_tokens)
+    incoming = IntermediateTensors(
+        {"hidden_states": torch.ones((num_tokens, 4)), "residual": torch.ones((num_tokens, 4))}
+    )
+    out = _patched_forward(model, None, positions, incoming)
+    assert norm_inputs == [((num_tokens, 4), (num_tokens, 4), 2.0, 5.0)]
+    torch.testing.assert_close(out, torch.full((num_tokens, 4), 7.0))
+    assert len(calls) == 1
